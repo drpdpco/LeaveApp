@@ -577,6 +577,33 @@ function formatAlternateArrangementsPlain(l){
   }
   return l.alternateAdjustment || '-';
 }
+function formatLeaveDurationHTML(l){
+  if(l.halfDaySession){
+    return `${fmtDate(l.fromDate)}<div style="color:var(--muted);font-size:11px;">Half day — ${l.halfDaySession}</div>`;
+  }
+  return `${fmtDate(l.fromDate)} — ${fmtDate(l.toDate)}<div style="color:var(--muted);font-size:11px;">${l.numDays} day(s)</div>`;
+}
+function formatLeaveDurationPlain(l){
+  if(l.halfDaySession){
+    return `${fmtDate(l.fromDate)} (Half day - ${l.halfDaySession})`;
+  }
+  return `${fmtDate(l.fromDate)} - ${fmtDate(l.toDate)}`;
+}
+function toggleHalfDayUI(){
+  const checkbox = document.getElementById('half-day-checkbox');
+  const sessionWrap = document.getElementById('half-day-session-wrap');
+  const fromDateInput = document.querySelector('#leave-form [name=fromDate]');
+  const toDateInput = document.querySelector('#leave-form [name=toDate]');
+  if(!checkbox) return;
+  if(checkbox.checked){
+    sessionWrap.style.display = 'block';
+    toDateInput.value = fromDateInput.value;
+    toDateInput.disabled = true;
+  }else{
+    sessionWrap.style.display = 'none';
+    toDateInput.disabled = false;
+  }
+}
 function updateFileDropUI(){
   const zone = document.getElementById('file-drop-zone');
   if(!zone) return;
@@ -624,8 +651,11 @@ async function submitLeave(e){
   e.preventDefault();
   const form = e.target;
   const fromDate = form.fromDate.value;
-  const toDate = form.toDate.value;
+  let toDate = form.toDate.value;
   const reason = form.reason.value.trim();
+  const isHalfDay = document.getElementById('half-day-checkbox') ? document.getElementById('half-day-checkbox').checked : false;
+  const halfDaySession = isHalfDay ? document.getElementById('half-day-session').value : '';
+  if(isHalfDay) toDate = fromDate;
 
   const altRowEls = Array.from(document.querySelectorAll('#alt-arrangements .alt-row'));
   const alternateArrangements = [];
@@ -660,10 +690,10 @@ async function submitLeave(e){
   if(fromDate < todayISO()){
     showToast('Leave cannot be applied for past dates — please choose today or a future date.', 'err'); return;
   }
-  if(new Date(toDate) < new Date(fromDate)){
+  if(!isHalfDay && new Date(toDate) < new Date(fromDate)){
     showToast('"To" date cannot be before "From" date.', 'err'); return;
   }
-  const numDays = daysBetween(fromDate, toDate);
+  const numDays = isHalfDay ? 0.5 : daysBetween(fromDate, toDate);
   const stats = lecturerLeaveStats(state.currentUser.id);
   if(numDays > stats.remaining){
     showToast(`Only ${stats.remaining} day(s) of leave remain for ${state.policy.periodLabel}.`, 'err'); return;
@@ -672,6 +702,7 @@ async function submitLeave(e){
   const record = {
     id, lecturerId: state.currentUser.id, lecturerName: state.currentUser.name,
     fromDate, toDate, numDays, reason, alternateArrangements,
+    halfDaySession: isHalfDay ? halfDaySession : '',
     fileName: state.pendingFile ? state.pendingFile.name : '',
     fileType: state.pendingFile ? state.pendingFile.type : '',
     fileData: state.pendingFile ? state.pendingFile.data : '',
@@ -750,7 +781,7 @@ function generateLeaveReportPDF(){
     .sort((a,b)=> (a.lecturerName||'').localeCompare(b.lecturerName||'') || new Date(a.fromDate)-new Date(b.fromDate))
     .map(l => [
       l.lecturerName,
-      `${fmtDate(l.fromDate)} - ${fmtDate(l.toDate)}`,
+      formatLeaveDurationPlain(l),
       String(l.numDays),
       l.reason,
       formatAlternateArrangementsPlain(l),
@@ -988,7 +1019,7 @@ function renderAdminLeaves(){
   const rows = filtered.map(l => `
     <tr>
       <td><b>${l.lecturerName}</b><div style="color:var(--muted);font-size:11px;">Applied ${fmtDate(l.appliedOn)}</div></td>
-      <td>${fmtDate(l.fromDate)} — ${fmtDate(l.toDate)}<div style="color:var(--muted);font-size:11px;">${l.numDays} day(s)</div></td>
+      <td>${formatLeaveDurationHTML(l)}</td>
       <td style="max-width:180px;">${l.reason}</td>
       <td style="max-width:200px;">${formatAlternateArrangements(l)}</td>
       <td>${l.fileName ? `<button class="link-btn" data-view-file="${l.id}">${l.fileName}</button>` : '<span style="color:var(--muted);">—</span>'}</td>
@@ -1074,7 +1105,7 @@ function renderLecturer(){
 
   const rows = myLeaves.map(l => `
     <tr>
-      <td>${fmtDate(l.fromDate)} — ${fmtDate(l.toDate)}<div style="color:var(--muted);font-size:11px;">${l.numDays} day(s)</div></td>
+      <td>${formatLeaveDurationHTML(l)}</td>
       <td style="max-width:200px;">${l.reason}</td>
       <td style="max-width:200px;">${formatAlternateArrangements(l)}</td>
       <td>${l.fileName ? `<button class="link-btn" data-view-file="${l.id}">${l.fileName}</button>` : '<span style="color:var(--muted);">—</span>'}</td>
@@ -1104,6 +1135,17 @@ function renderLecturer(){
             <label>To date</label>
             <input name="toDate" type="date" min="${todayISO()}" required />
           </div>
+        </div>
+        <div class="field" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+          <input type="checkbox" id="half-day-checkbox" style="width:auto;margin:0;" />
+          <label for="half-day-checkbox" style="margin:0;font-weight:600;">Half day leave</label>
+        </div>
+        <div class="field" id="half-day-session-wrap" style="display:none;">
+          <label>Session</label>
+          <select id="half-day-session">
+            <option value="Forenoon">Forenoon</option>
+            <option value="Afternoon">Afternoon</option>
+          </select>
         </div>
         <div class="field">
           <label>Short reason for leave</label>
@@ -1310,6 +1352,8 @@ function attachHandlers(){
   if($('#leave-form')) $('#leave-form').addEventListener('submit', submitLeave);
   $$('#alt-arrangements .alt-row').forEach(rowEl => attachAltRowHandlers(rowEl));
   if($('#btn-add-alt-row')) $('#btn-add-alt-row').addEventListener('click', addAltRow);
+  if($('#half-day-checkbox')) $('#half-day-checkbox').addEventListener('change', toggleHalfDayUI);
+  if($('#leave-form [name=fromDate]')) $('#leave-form [name=fromDate]').addEventListener('change', toggleHalfDayUI);
   if($('#file-drop-zone')) $('#file-drop-zone').addEventListener('click', (e)=>{
     if(e.target.id === 'clear-file') return;
     $('#file-input').click();
