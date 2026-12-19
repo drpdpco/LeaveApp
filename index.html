@@ -308,6 +308,8 @@ async function ensureDefaults(){
     policy = {totalLeaves:15, periodLabel:'July 2026 – May 2027'};
     await fsSetDoc('config/leavePolicy', policy);
   }
+  if(!(await fsGetDoc('config/inchargeCO'))) await fsSetDoc('config/inchargeCO', {username:'incharge_co', password:'co@12345', department:'CO'});
+  if(!(await fsGetDoc('config/inchargeSH'))) await fsSetDoc('config/inchargeSH', {username:'incharge_sh', password:'sh@12345', department:'SH'});
   const existingClasses = await fsGetCollection('classes');
   if(existingClasses.length === 0){
     const defaults = ['CO-1-K', 'CO-3-K', 'CO-5-K'];
@@ -335,17 +337,19 @@ async function getAllClasses(){
 let state = {
   loading:true,
   view:'login',        // login | admin | lecturer
-  loginTab:'lecturer',  // admin | lecturer
+  loginTab:'lecturer',  // admin | lecturer | incharge
   loginError:'',
   currentUser:null,     // lecturer object OR {username} for admin
   adminTab:'lecturers', // lecturers | leaves | settings
   lecturers:[],
   leaves:[],
+  incharges:{},
   classes:[],
   policy:{totalLeaves:15, periodLabel:''},
   modal:null,           // {type, data}
   toast:null,
   leaveFilterStatus:'All',
+  leaveFilterDept:'All',
   leaveFilterLecturer:'All',
   pendingFile:null      // {name, type, data}
 };
@@ -395,6 +399,32 @@ async function refreshData(){
   state.leaves = leaves;
   state.classes = classes;
   state.policy = policy || state.policy || {totalLeaves:15, periodLabel:''};
+  if(state.view==='admin' || state.loginTab==='admin'){
+    const [co, sh] = await Promise.all([fsGetDoc('config/inchargeCO'), fsGetDoc('config/inchargeSH')]);
+    state.incharges = {CO:co, SH:sh};
+  }
+}
+
+/* ============================ DEPARTMENTS ============================ */
+const DEPTS = {CO:'Computer Engineering', SH:'Science & Humanities'};
+function normDept(v){ return /science|humanit|^sh$/i.test(String(v||'')) ? 'SH' : 'CO'; }
+function deptLabel(code){ return DEPTS[code] || DEPTS.CO; }
+function lecturerDeptCode(lecturerId){
+  const lec = state.lecturers.find(x=>x.id===lecturerId);
+  return normDept(lec ? lec.department : '');
+}
+function getLeaveDept(l){ return l.department ? normDept(l.department) : lecturerDeptCode(l.lecturerId); }
+function scopeDept(){
+  if(state.view==='incharge') return state.currentUser.department;
+  return state.leaveFilterDept==='All' ? null : state.leaveFilterDept;
+}
+function scopedLeaves(){
+  const d = scopeDept();
+  let out = state.leaves;
+  if(d) out = out.filter(l=>getLeaveDept(l)===d);
+  if(state.leaveFilterStatus !== 'All') out = out.filter(l=>(l.status||'Pending')===state.leaveFilterStatus);
+  if(state.leaveFilterLecturer !== 'All') out = out.filter(l=>l.lecturerId===state.leaveFilterLecturer);
+  return out;
 }
 
 /* ============================ AUTH ============================ */
@@ -410,6 +440,16 @@ async function handleLogin(e){
       setState({view:'admin', currentUser:{username}, loginError:'', adminTab:'lecturers'});
     }else{
       setState({loginError:'Incorrect admin username or password.'});
+    }
+  }else if(state.loginTab === 'incharge'){
+    const docs = [await fsGetDoc('config/inchargeCO'), await fsGetDoc('config/inchargeSH')];
+    const m = docs.find(c => c && c.username === username && c.password === password);
+    if(m){
+      const dept = normDept(m.department);
+      await refreshData();
+      setState({view:'incharge', currentUser:{role:'incharge', department:dept, username, name:'Incharge – '+deptLabel(dept)}, loginError:'', leaveFilterStatus:'All', leaveFilterLecturer:'All', leaveFilterDept:'All'});
+    }else{
+      setState({loginError:'Incorrect incharge username or password.'});
     }
   }else{
     const lecturers = await getAllLecturers();
@@ -701,6 +741,7 @@ async function submitLeave(e){
   const id = 'leave_' + Date.now();
   const record = {
     id, lecturerId: state.currentUser.id, lecturerName: state.currentUser.name,
+    department: normDept(state.currentUser.department),
     fromDate, toDate, numDays, reason, alternateArrangements,
     halfDaySession: isHalfDay ? halfDaySession : '',
     fileName: state.pendingFile ? state.pendingFile.name : '',
@@ -720,7 +761,13 @@ async function submitLeave(e){
 async function setLeaveStatus(id, status){
   const rec = await fsGetDoc('leaves/'+id);
   if(!rec) return;
+  if(state.view==='incharge'){
+    const d = rec.department ? normDept(rec.department) : lecturerDeptCode(rec.lecturerId);
+    if(d !== state.currentUser.department){ showToast('You can only decide applications of your own department.', 'err'); return; }
+  }else if(state.view!=='admin'){ return; }
   rec.status = status;
+  rec.decidedBy = state.view==='incharge' ? state.currentUser.name : 'Admin';
+  rec.decidedOn = new Date().toISOString();
   await fsSetDoc('leaves/'+id, rec);
   await refreshData();
   render();
@@ -748,7 +795,9 @@ function generateLeaveReportPDF(){
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(11);
   doc.setTextColor(110,90,45);
-  doc.text('Computer Engineering Department', pageWidth/2, 56, {align:'center'});
+  const _sd = scopeDept();
+  const deptText = _sd ? deptLabel(_sd)+' Department' : 'Computer Engineering and Science & Humanities Departments';
+  doc.text(deptText, pageWidth/2, 56, {align:'center'});
 
   doc.setDrawColor(201,162,75);
   doc.setLineWidth(1.4);
@@ -759,15 +808,13 @@ function generateLeaveReportPDF(){
   doc.setTextColor(30,30,30);
   doc.text('Leave Applications Report', 40, 100);
 
-  let filtered = state.leaves;
-  if(state.leaveFilterStatus !== 'All') filtered = filtered.filter(l=>l.status===state.leaveFilterStatus);
-  if(state.leaveFilterLecturer !== 'All') filtered = filtered.filter(l=>l.lecturerId===state.leaveFilterLecturer);
+  const filtered = scopedLeaves();
 
   const lecturerLabel = state.leaveFilterLecturer==='All' ? 'All lecturers' : ((state.lecturers.find(l=>l.id===state.leaveFilterLecturer)||{}).name || 'All lecturers');
   doc.setFont('helvetica','normal');
   doc.setFontSize(9.5);
   doc.setTextColor(100,100,100);
-  doc.text(`Status: ${state.leaveFilterStatus}   |   Lecturer: ${lecturerLabel}   |   Period: ${state.policy.periodLabel}`, 40, 116);
+  doc.text(`Department: ${_sd ? deptLabel(_sd) : 'All'}   |   Status: ${state.leaveFilterStatus}   |   Lecturer: ${lecturerLabel}   |   Period: ${state.policy.periodLabel}`, 40, 116);
   doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, 40, 130);
 
   const approvedCount = filtered.filter(l=>l.status==='Approved').length;
@@ -810,13 +857,13 @@ function generateLeaveReportPDF(){
         doc.setFontSize(8);
         doc.setTextColor(150,150,150);
         doc.text(`Page ${data.pageNumber}`, pageWidth-40, pageHeight-20, {align:'right'});
-        doc.text('Dr. Panjabrao Deshmukh Polytechnic, Amravati — Computer Engineering Department', 40, pageHeight-20);
+        doc.text('Dr. Panjabrao Deshmukh Polytechnic, Amravati — ' + deptText, 40, pageHeight-20);
       }
     });
   }
 
   const stamp = new Date().toISOString().slice(0,10);
-  doc.save(`Leave_Report_${stamp}.pdf`);
+  doc.save(`Leave_Report_${_sd||'All'}_${stamp}.pdf`);
 }
 
 function viewLeaveFile(leave){
@@ -834,6 +881,26 @@ async function savePolicyForm(e){
   await refreshData();
   render();
   showToast('Leave policy updated.', 'ok');
+}
+async function saveInchargeForm(e){
+  e.preventDefault();
+  const form = e.target;
+  const users = {};
+  for(const k of ['CO','SH']){
+    const old = (await fsGetDoc('config/incharge'+k)) || {};
+    const username = form.elements['user_'+k].value.trim();
+    const np = form.elements['pass_'+k].value;
+    if(!username){ showToast('Username cannot be empty.', 'err'); return; }
+    if(np && np.length < 4){ showToast('Password should be at least 4 characters.', 'err'); return; }
+    users[k] = {username, password: np || old.password || (k==='CO'?'co@12345':'sh@12345'), department:k};
+  }
+  if(users.CO.username === users.SH.username){ showToast('The two incharges need different usernames.', 'err'); return; }
+  const a = await fsSetDoc('config/inchargeCO', users.CO);
+  const b = await fsSetDoc('config/inchargeSH', users.SH);
+  if(!a || !b){ showToast('Could not save incharge logins.', 'err'); return; }
+  await refreshData();
+  render();
+  showToast('Incharge logins updated.', 'ok');
 }
 async function changeAdminPassword(e){
   e.preventDefault();
@@ -874,6 +941,7 @@ function render(){
     if(state.view === 'login') body = renderLogin();
     else if(state.view === 'admin') body = renderAdmin();
     else if(state.view === 'lecturer') body = renderLecturer();
+    else if(state.view === 'incharge') body = renderIncharge();
 
     root.innerHTML = `
       ${letterhead()}
@@ -906,11 +974,12 @@ function renderLogin(){
     <div class="login-card">
       <div class="login-tabs">
         <div class="login-tab ${state.loginTab==='lecturer'?'active':''}" data-tab="lecturer">Lecturer Login</div>
+        <div class="login-tab ${state.loginTab==='incharge'?'active':''}" data-tab="incharge">Incharge Login</div>
         <div class="login-tab ${state.loginTab==='admin'?'active':''}" data-tab="admin">Admin Login</div>
       </div>
       <div class="login-body">
-        <h3>${state.loginTab==='admin' ? 'Administrator sign in' : 'Lecturer sign in'}</h3>
-        <div class="hint">${state.loginTab==='admin' ? 'Manage lecturers and review leave applications.' : 'Apply for leave and track your application status.'}</div>
+        <h3>${state.loginTab==='admin' ? 'Administrator sign in' : state.loginTab==='incharge' ? 'Incharge sign in' : 'Lecturer sign in'}</h3>
+        <div class="hint">${state.loginTab==='admin' ? 'Manage lecturers and review leave applications.' : state.loginTab==='incharge' ? 'Approve or reject leave applications of your department.' : 'Apply for leave and track your application status.'}</div>
         ${state.loginError ? `<div class="error-msg">${state.loginError}</div>` : ''}
         <form id="login-form">
           <div class="field">
@@ -1008,24 +1077,28 @@ function renderAdminClasses(){
   </div>`;
 }
 
-function renderAdminLeaves(){
-  const statusOptions = ['All','Pending','Approved','Rejected'];
-  let filtered = state.leaves;
-  if(state.leaveFilterStatus !== 'All') filtered = filtered.filter(l=>l.status===state.leaveFilterStatus);
-  if(state.leaveFilterLecturer !== 'All') filtered = filtered.filter(l=>l.lecturerId===state.leaveFilterLecturer);
+function renderIncharge(){
+  return `<main>${renderAdminLeaves()}</main>`;
+}
 
-  const lecOptions = state.lecturers.map(l=>`<option value="${l.id}" ${state.leaveFilterLecturer===l.id?'selected':''}>${l.name}</option>`).join('');
+function renderAdminLeaves(){
+  const isIncharge = state.view==='incharge';
+  const statusOptions = ['All','Pending','Approved','Rejected'];
+  const d = scopeDept();
+  const filtered = scopedLeaves();
+  const lecList = d ? state.lecturers.filter(l=>normDept(l.department)===d) : state.lecturers;
+  const lecOptions = lecList.map(l=>`<option value="${l.id}" ${state.leaveFilterLecturer===l.id?'selected':''}>${l.name}</option>`).join('');
 
   const rows = filtered.map(l => `
     <tr>
-      <td><b>${l.lecturerName}</b><div style="color:var(--muted);font-size:11px;">Applied ${fmtDate(l.appliedOn)}</div></td>
+      <td><b>${l.lecturerName}</b><div style="color:var(--muted);font-size:11px;">${deptLabel(getLeaveDept(l))}</div><div style="color:var(--muted);font-size:11px;">Applied ${fmtDate(l.appliedOn)}</div></td>
       <td>${formatLeaveDurationHTML(l)}</td>
       <td style="max-width:180px;">${l.reason}</td>
       <td style="max-width:200px;">${formatAlternateArrangements(l)}</td>
       <td>${l.fileName ? `<button class="link-btn" data-view-file="${l.id}">${l.fileName}</button>` : '<span style="color:var(--muted);">—</span>'}</td>
-      <td><span class="pill pill-${(l.status || 'Pending').toLowerCase()}">${l.status || 'Pending'}</span></td>
+      <td><span class="pill pill-${(l.status || 'Pending').toLowerCase()}">${l.status || 'Pending'}</span>${l.decidedBy ? `<div style="color:var(--muted);font-size:11px;margin-top:3px;">by ${l.decidedBy}</div>` : ''}</td>
       <td style="white-space:nowrap;">
-        ${l.status==='Pending' ? `
+        ${(l.status||'Pending')==='Pending' ? `
           <button class="btn btn-success btn-sm" data-approve="${l.id}">Approve</button>
           <button class="btn btn-danger btn-sm" data-reject="${l.id}">Reject</button>
         ` : `<span style="color:var(--muted);font-size:11.5px;">—</span>`}
@@ -1035,13 +1108,17 @@ function renderAdminLeaves(){
   return `
   <div class="card">
     <div class="row-between">
-      <div><h3>Leave Applications</h3><div class="desc" style="margin-bottom:0;">Review, approve or reject requests from lecturers.</div></div>
+      <div><h3>Leave Applications${isIncharge ? ' — '+deptLabel(d) : ''}</h3><div class="desc" style="margin-bottom:0;">${isIncharge ? 'Review, approve or reject requests from lecturers of your department.' : 'Review, approve or reject requests from lecturers.'}</div></div>
       <div style="display:flex;gap:8px;">
         <button class="btn btn-gold btn-sm" id="btn-download-report">⬇ Download PDF Report</button>
         <button class="btn btn-outline btn-sm" id="btn-refresh-leaves">↻ Refresh</button>
       </div>
     </div>
     <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;">
+      ${isIncharge ? '' : `<select id="filter-dept" style="padding:8px 10px;border:1.5px solid var(--line);border-radius:6px;font-size:13px;">
+        <option value="All" ${state.leaveFilterDept==='All'?'selected':''}>All departments</option>
+        ${Object.keys(DEPTS).map(k=>`<option value="${k}" ${state.leaveFilterDept===k?'selected':''}>${DEPTS[k]}</option>`).join('')}
+      </select>`}
       <select id="filter-status" style="padding:8px 10px;border:1.5px solid var(--line);border-radius:6px;font-size:13px;">
         ${statusOptions.map(s=>`<option value="${s}" ${state.leaveFilterStatus===s?'selected':''}>${s}</option>`).join('')}
       </select>
@@ -1093,6 +1170,19 @@ function renderAdminSettings(){
         <input name="next" type="password" required />
       </div>
       <button type="submit" class="btn btn-primary">Update Password</button>
+    </form>
+  </div>
+  <div class="card">
+    <h3>Incharge Logins</h3>
+    <div class="desc">Set the login for each department incharge. Leave the password blank to keep it unchanged.</div>
+    <form id="incharge-form">
+      ${['CO','SH'].map(k=>{ const c = state.incharges[k] || {}; return `
+      <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px;">
+        <b>${DEPTS[k]}</b>
+        <div class="field"><label>Username</label><input name="user_${k}" type="text" value="${c.username||''}" required /></div>
+        <div class="field"><label>New password</label><input name="pass_${k}" type="password" placeholder="(unchanged)" /></div>
+      </div>`; }).join('')}
+      <button type="submit" class="btn btn-primary">Save Incharge Logins</button>
     </form>
   </div>`;
 }
@@ -1203,7 +1293,7 @@ function renderModal(){
             <div class="field"><label>Username</label><input name="username" type="text" value="${d.username}" required /></div>
             <div class="field"><label>Password</label><input name="password" type="text" value="${d.password}" required /></div>
             <div class="field"><label>Email (optional)</label><input name="email" type="email" value="${d.email||''}" /></div>
-            <div class="field"><label>Department</label><input name="department" type="text" value="${d.department||'Computer Engineering'}" required /></div>
+            <div class="field"><label>Department</label><select name="department" required>${Object.keys(DEPTS).map(k=>`<option value="${DEPTS[k]}" ${normDept(d.department)===k?'selected':''}>${DEPTS[k]}</option>`).join('')}</select></div>
           </div>
           <div class="modal-foot">
             <button type="button" class="btn btn-outline" id="modal-cancel">Cancel</button>
@@ -1339,6 +1429,8 @@ function attachHandlers(){
 
   if($('#policy-form')) $('#policy-form').addEventListener('submit', savePolicyForm);
   if($('#password-form')) $('#password-form').addEventListener('submit', changeAdminPassword);
+  if($('#incharge-form')) $('#incharge-form').addEventListener('submit', saveInchargeForm);
+  if($('#filter-dept')) $('#filter-dept').addEventListener('change', (e)=> setState({leaveFilterDept:e.target.value, leaveFilterLecturer:'All'}));
   if($('#btn-refresh-leaves')) $('#btn-refresh-leaves').addEventListener('click', async ()=>{
     try{ await refreshData(); render(); showToast('Refreshed.', 'ok'); }
     catch(e){ console.error(e); showToast('Refresh failed — check your connection.', 'err'); }
@@ -1366,7 +1458,7 @@ init();
 
 // Quietly keep data current for read-only admin views (safe: no open forms there).
 setInterval(async () => {
-  if(state.view === 'admin' && !state.modal && (state.adminTab === 'leaves' || state.adminTab === 'lecturers')){
+  if(((state.view === 'admin' && (state.adminTab === 'leaves' || state.adminTab === 'lecturers')) || state.view === 'incharge') && !state.modal){
     try{ await refreshData(); render(); }
     catch(e){ console.error('Auto-refresh failed', e); }
   }
